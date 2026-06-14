@@ -51,13 +51,11 @@ def is_allowed(uid): return not ALLOWED_USERS or uid in ALLOWED_USERS
 
 
 async def solve_captcha(page) -> bool:
-    """OCR-solve the savefrom captcha if it appears."""
     try:
         import io
         import pytesseract
         from PIL import Image, ImageFilter
 
-        # Find captcha image
         cap_img = None
         for sel in ["img[src*='captcha']", "img[src*='sfcaptcha']",
                     "#sf_indicator_box img", ".downloader-2 img"]:
@@ -85,10 +83,8 @@ async def solve_captcha(page) -> bool:
         if len(text) < 2:
             return False
 
-        # Find captcha input
         cap_input = None
-        for sel in ["input[type='text']:not(#sf_url)", "#sf_indicator_box input",
-                    ".downloader-2 input[type='text']"]:
+        for sel in ["input[type='text']:not(#sf_url)", "#sf_indicator_box input"]:
             el = page.locator(sel).first
             if await el.is_visible():
                 cap_input = el
@@ -100,7 +96,6 @@ async def solve_captcha(page) -> bool:
         await cap_input.fill(text)
         await page.wait_for_timeout(300)
 
-        # Submit
         for sel in ["button[type='submit']", "button.submit", "button"]:
             el = page.locator(sel).first
             if await el.is_visible():
@@ -110,11 +105,52 @@ async def solve_captcha(page) -> bool:
             await cap_input.press("Enter")
 
         await page.wait_for_timeout(2000)
-        log.info("Captcha submitted")
         return True
 
     except Exception as e:
         log.error(f"Captcha error: {e}")
+        return False
+
+
+async def get_download_url(page) -> str | None:
+    """
+    Try to get the direct download URL from the result
+    instead of relying on Playwright's download interception.
+    """
+    # Try getting href from download button directly
+    for sel in ["a.link.link-download", "a[href*='.mp4']", "a[download]"]:
+        try:
+            el = page.locator(sel).first
+            if await el.is_visible():
+                href = await el.get_attribute("href")
+                if href and href.startswith("http"):
+                    log.info(f"Direct URL found ({sel}): {href[:80]}")
+                    return href
+        except Exception:
+            pass
+    return None
+
+
+async def download_url_to_file(url: str, dest: Path) -> bool:
+    """Download a direct URL to a file using aiohttp."""
+    try:
+        import aiohttp
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://en1.savefrom.net/",
+        }
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=300)) as r:
+                if r.status == 200:
+                    with open(dest, "wb") as f:
+                        async for chunk in r.content.iter_chunked(1024 * 64):
+                            f.write(chunk)
+                    return True
+                else:
+                    log.error(f"HTTP {r.status} for {url}")
+                    return False
+    except Exception as e:
+        log.error(f"Direct download error: {e}")
         return False
 
 
@@ -126,14 +162,19 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
 
         try:
             await status_msg.edit_text(f"🌐 Opening savefrom.net…\n🔗 `{video_url}`")
+            log.info(f"Going to savefrom for: {video_url}")
+
             await page.goto(SAVEFROM_URL, wait_until="domcontentloaded", timeout=30_000)
             await page.wait_for_timeout(2000)
 
             # Check US block
             body = await page.inner_text("body")
             if "Discontinuation of Service" in body:
+                log.error("savefrom.net US block detected")
                 await status_msg.edit_text("❌ savefrom.net blocked this server's IP.")
                 return None
+
+            log.info("Page loaded OK — filling URL")
 
             # Fill URL
             inp = page.locator("input#sf_url")
@@ -141,12 +182,13 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
             await inp.fill(video_url)
             await page.click("button#sf_submit")
             await status_msg.edit_text(f"⏳ Processing…\n🔗 `{video_url}`")
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(4000)
 
             # Handle captcha loop
             for cap_try in range(3):
                 dl_visible = await page.locator("a.link.link-download").first.is_visible()
                 if dl_visible:
+                    log.info("Download button visible — no captcha needed")
                     break
 
                 cap_visible = False
@@ -160,23 +202,38 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
                     await status_msg.edit_text(f"🔐 Solving captcha ({cap_try+1}/3)…")
                     solved = await solve_captcha(page)
                     if not solved:
-                        ss = DOWNLOAD_DIR / "captcha.png"
-                        await page.screenshot(path=str(ss))
-                        await status_msg.reply_photo(
-                            photo=str(ss),
-                            caption="⚠️ Could not solve captcha automatically."
-                        )
-                        ss.unlink(missing_ok=True)
+                        log.error("Captcha solve failed")
                         return None
                     await page.wait_for_timeout(3000)
                 else:
-                    await page.wait_for_timeout(2000)
+                    log.info(f"No captcha and no download button yet — waiting... (try {cap_try+1})")
+                    await page.wait_for_timeout(3000)
 
             # Wait for download button
+            log.info("Waiting for download button...")
             dl_btn = page.locator("a.link.link-download").first
             await dl_btn.wait_for(state="visible", timeout=60_000)
-            await status_msg.edit_text("⬇️ Downloading file…")
+            log.info("Download button found!")
 
+            # First try: get direct URL and download with aiohttp
+            direct_url = await get_download_url(page)
+            if direct_url:
+                # Determine filename from URL
+                fname = direct_url.split("/")[-1].split("?")[0]
+                if not fname.endswith((".mp4", ".webm", ".mkv", ".mov")):
+                    fname = "video.mp4"
+                save_path = DOWNLOAD_DIR / fname
+
+                await status_msg.edit_text(f"⬇️ Downloading `{fname}`…")
+                log.info(f"Downloading directly: {direct_url[:80]}")
+                ok = await download_url_to_file(direct_url, save_path)
+                if ok and save_path.exists() and save_path.stat().st_size > 1000:
+                    log.info(f"Direct download OK: {save_path}")
+                    return save_path
+                log.warning("Direct download failed — trying Playwright intercept")
+
+            # Fallback: Playwright download interception
+            await status_msg.edit_text("⬇️ Intercepting download…")
             async with page.expect_download(timeout=120_000) as dl_info:
                 await dl_btn.click()
 
@@ -184,18 +241,18 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
             name = dl.suggested_filename or "video.mp4"
             save_path = DOWNLOAD_DIR / name
             await dl.save_as(str(save_path))
-            log.info(f"Saved: {save_path}")
+            log.info(f"Playwright download OK: {save_path}")
             return save_path
 
         except Exception as e:
-            log.error(f"Download error: {e}")
+            log.error(f"Download error: {e}", exc_info=True)
             try:
                 ss = DOWNLOAD_DIR / "error.png"
                 await page.screenshot(path=str(ss))
-                await status_msg.reply_photo(photo=str(ss), caption=f"❌ `{e}`")
+                await status_msg.reply_photo(photo=str(ss), caption=f"❌ Error: `{str(e)[:200]}`")
                 ss.unlink(missing_ok=True)
             except Exception:
-                pass
+                await status_msg.edit_text(f"❌ Error: `{str(e)[:200]}`")
             return None
         finally:
             await context.close()
@@ -225,8 +282,8 @@ async def process_queue():
             else:
                 await status.edit_text("❌ Download failed.")
         except Exception as e:
-            log.error(e)
-            await status.edit_text(f"❌ `{e}`")
+            log.error(f"Queue error: {e}", exc_info=True)
+            await status.edit_text(f"❌ `{str(e)[:200]}`")
         await asyncio.sleep(2)
 
     async with queue_lock:
@@ -245,7 +302,7 @@ async def cmd_start(_, m: Message):
 @app.on_message(filters.command("queue"))
 async def cmd_queue(_, m: Message):
     if not queue: return await m.reply("✅ Empty.")
-    await m.reply("📋\n" + "\n".join(f"{i+1}. `{u}`" for i,(_, u) in enumerate(queue)))
+    await m.reply("📋\n" + "\n".join(f"{i+1}. `{u}`" for i, (_, u) in enumerate(queue)))
 
 @app.on_message(filters.command("cancel"))
 async def cmd_cancel(_, m: Message):
@@ -254,7 +311,7 @@ async def cmd_cancel(_, m: Message):
             queue.remove(item); return await m.reply("🗑 Removed.")
     await m.reply("Nothing to cancel.")
 
-@app.on_message(filters.text & ~filters.command(["start", "queue", "cancel"]))
+@app.on_message(filters.text & ~filters.command(["start", "queue", "cancel", "debug", "debugurl"]))
 async def handle_url(_, m: Message):
     if not is_allowed(m.from_user.id): return await m.reply("⛔")
     url = m.text.strip()
@@ -264,6 +321,72 @@ async def handle_url(_, m: Message):
     asyncio.create_task(process_queue())
 
 
+
+@app.on_message(filters.command("debug"))
+async def cmd_debug(_, m: Message):
+    if not is_allowed(m.from_user.id): return await m.reply("⛔")
+    wait = await m.reply("🔍 Opening browser and taking screenshot…")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        context = await browser.new_context(**CTX_KWARGS)
+        page = await context.new_page()
+        try:
+            await page.goto(SAVEFROM_URL, wait_until="domcontentloaded", timeout=30_000)
+            await page.wait_for_timeout(3000)
+            ss = DOWNLOAD_DIR / "debug.png"
+            await page.screenshot(path=str(ss), full_page=False)
+            title = await page.title()
+            url = page.url
+            await wait.delete()
+            await app.send_photo(
+                m.chat.id, photo=str(ss),
+                caption=f"🖥 **Browser screenshot**\n**Title:** `{title}`\n**URL:** `{url}`"
+            )
+            ss.unlink(missing_ok=True)
+        except Exception as e:
+            await wait.edit_text(f"❌ Debug failed: `{e}`")
+        finally:
+            await context.close()
+            await browser.close()
+
+
+@app.on_message(filters.command("debugurl"))
+async def cmd_debugurl(_, m: Message):
+    """Debug a specific URL — shows screenshot after submitting it to savefrom."""
+    if not is_allowed(m.from_user.id): return await m.reply("⛔")
+    parts = m.text.split(None, 1)
+    if len(parts) < 2: return await m.reply("Usage: /debugurl <video_url>")
+    video_url = parts[1].strip()
+    wait = await m.reply(f"🔍 Testing `{video_url}`…")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        context = await browser.new_context(**CTX_KWARGS)
+        page = await context.new_page()
+        try:
+            await page.goto(SAVEFROM_URL, wait_until="domcontentloaded", timeout=30_000)
+            await page.wait_for_timeout(2000)
+            inp = page.locator("input#sf_url")
+            await inp.wait_for(state="visible", timeout=10_000)
+            await inp.fill(video_url)
+            await page.click("button#sf_submit")
+            await page.wait_for_timeout(5000)
+            ss = DOWNLOAD_DIR / "debugurl.png"
+            await page.screenshot(path=str(ss), full_page=False)
+            title = await page.title()
+            await wait.delete()
+            await app.send_photo(
+                m.chat.id, photo=str(ss),
+                caption=f"🖥 After submitting URL\n**Title:** `{title}`"
+            )
+            ss.unlink(missing_ok=True)
+        except Exception as e:
+            await wait.edit_text(f"❌ Debug failed: `{e}`")
+        finally:
+            await context.close()
+            await browser.close()
+
+
 if __name__ == "__main__":
     log.info("Bot starting…")
     app.run()
+# already defined above — just need to add /debug handler
