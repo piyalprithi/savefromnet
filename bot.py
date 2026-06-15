@@ -184,6 +184,29 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
             await status_msg.edit_text(f"⏳ Processing…\n🔗 `{video_url}`")
             await page.wait_for_timeout(4000)
 
+            # Close any modal/dialog overlay that blocks clicks
+            for close_sel in [
+                ".a11y-dialog-close",
+                ".close-modal",
+                ".close-modal-icon", 
+                "[data-a11y-dialog-hide]",
+                ".a11y-dialog-overlay",
+                "#output-dialog .a11y-dialog-close",
+            ]:
+                try:
+                    el = page.locator(close_sel).first
+                    if await el.is_visible():
+                        await el.click()
+                        log.info(f"Closed dialog via {close_sel}")
+                        await page.wait_for_timeout(1000)
+                        break
+                except Exception:
+                    pass
+
+            # Also try pressing Escape to close any modal
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(500)
+
             # Handle captcha loop
             for cap_try in range(3):
                 dl_visible = await page.locator("a.link.link-download").first.is_visible()
@@ -214,6 +237,19 @@ async def download_with_savefrom(video_url: str, status_msg: Message) -> Path | 
             dl_btn = page.locator("a.link.link-download").first
             await dl_btn.wait_for(state="visible", timeout=60_000)
             log.info("Download button found!")
+
+            # Close overlay again just before clicking download
+            for close_sel in [".a11y-dialog-close", ".close-modal-icon", "[data-a11y-dialog-hide]"]:
+                try:
+                    el = page.locator(close_sel).first
+                    if await el.is_visible():
+                        await el.click(force=True)
+                        await page.wait_for_timeout(500)
+                        break
+                except Exception:
+                    pass
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(500)
 
             # First try: get direct URL and download with aiohttp
             direct_url = await get_download_url(page)
